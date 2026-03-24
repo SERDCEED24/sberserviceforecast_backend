@@ -1,0 +1,24 @@
+# Основной фреймворк API
+fastapi
+uvicorn[standard]
+pydantic
+
+# Работа с базой данных
+sqlalchemy
+psycopg[binary]
+
+# Графический интерфейс (GUI)
+PySide6
+
+# Аналитика и работа с данными
+pandas
+openpyxl
+scikit-learn
+matplotlib
+
+# Вспомогательное
+python-dotenv
+sqlalchemy-schemadisplay
+pydot
+python-multipart
+requests

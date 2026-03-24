@@ -1,0 +1,3 @@
+/.venv/
+.env
+/backend/db/db_schema_diagram.png
