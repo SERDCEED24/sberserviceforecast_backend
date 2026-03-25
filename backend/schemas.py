@@ -174,6 +174,12 @@ class ForecastRunMode(str, Enum):
     COMBINED = "combined"
 
 
+class ForecastModelType(str, Enum):
+    LINEAR_REGRESSION = "linear_regression"
+    RANDOM_FOREST = "random_forest"
+    GRADIENT_BOOSTING = "gradient_boosting"
+
+
 class AnalyticsMode(str, Enum):
     STORED_FORECAST = "stored_forecast"
     BACKTEST = "backtest"
@@ -193,6 +199,7 @@ class ForecastRequest(BaseModel):
     date_from: Optional[date] = None
     date_to: Optional[date] = None
     mode: ForecastRunMode = ForecastRunMode.FUTURE
+    model: ForecastModelType = ForecastModelType.LINEAR_REGRESSION
 
     @model_validator(mode="after")
     def validate_dates(self) -> "ForecastRequest":
@@ -239,6 +246,7 @@ class AnalyticsSeriesRequest(BaseModel):
     include_fact: bool = True
     include_forecast: bool = True
     mode: AnalyticsMode = AnalyticsMode.COMBINED
+    model: ForecastModelType = ForecastModelType.LINEAR_REGRESSION
 
     @model_validator(mode="after")
     def validate_fields(self) -> "AnalyticsSeriesRequest":

@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
+from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
 from sklearn.linear_model import LinearRegression
 from sqlalchemy import and_
 from sqlalchemy.orm import Session
@@ -16,6 +17,7 @@ from backend.schemas import (
     AnalyticsMode,
     AnalyticsSeriesRequest,
     AnalyticsSeriesResponse,
+    ForecastModelType,
     ForecastPersistenceInfo,
     ForecastRecord,
     ForecastRequest,
@@ -26,13 +28,28 @@ from backend.schemas import (
     SeriesSource,
 )
 
-MODEL_NAME = "linear_regression_time_ordinal_v1"
+MODEL_NAME_BY_TYPE = {
+    ForecastModelType.LINEAR_REGRESSION: "linear_regression_calendar_lags_v2",
+    ForecastModelType.RANDOM_FOREST: "random_forest_calendar_lags_v1",
+    ForecastModelType.GRADIENT_BOOSTING: "gradient_boosting_calendar_lags_v1",
+}
+FALLBACK_MODEL_NAME = "linear_regression_time_ordinal_v1"
+ROLLING_WINDOWS = (3, 7)
+MIN_ADVANCED_TRAIN_ROWS = 3
 
 
 @dataclass
 class DateRange:
     date_from: date
     date_to: date
+
+
+@dataclass
+class FittedForecastModel:
+    estimator: object
+    model_type: ForecastModelType
+    model_name: str
+    use_advanced_features: bool
 
 
 def _add_months(base: date, months: int) -> date:
@@ -101,33 +118,155 @@ class ForecastEngine:
         return {point_date: round(point_value, 4) for point_date, point_value in rows}
 
     @staticmethod
-    def _fit_model(points: List[Tuple[date, float]]) -> LinearRegression:
+    def _fit_linear_time_model(points: List[Tuple[date, float]]) -> LinearRegression:
         if len(points) < 2:
-            raise ValueError("Недостаточно данных для прогноза. Нужно минимум 2 фактические точки.")
+            raise ValueError("Insufficient data for forecasting. At least 2 factual points are required.")
 
         x_values = np.array([item_date.toordinal() for item_date, _ in points], dtype=np.int64).reshape(-1, 1)
         y_values = np.array([item_value for _, item_value in points], dtype=np.float64)
-
         model = LinearRegression()
         model.fit(x_values, y_values)
         return model
+
+    @staticmethod
+    def _get_season(item_date: date) -> int:
+        return (item_date.month - 1) // 3
+
+    @staticmethod
+    def _history_pairs_before(history_map: Dict[date, float], target_date: date) -> List[Tuple[date, float]]:
+        return sorted(
+            ((item_date, item_value) for item_date, item_value in history_map.items() if item_date < target_date),
+            key=lambda item: item[0],
+        )
+
+    def _get_lag_value(self, history_map: Dict[date, float], target_date: date, lag_days: int) -> Optional[float]:
+        cutoff_date = target_date - timedelta(days=lag_days)
+        eligible_pairs = self._history_pairs_before(history_map, cutoff_date + timedelta(days=1))
+        if not eligible_pairs:
+            return None
+        return float(eligible_pairs[-1][1])
+
+    def _get_rolling_mean(self, history_map: Dict[date, float], target_date: date, window_days: int) -> Optional[float]:
+        window_start = target_date - timedelta(days=window_days)
+        values = [
+            item_value
+            for item_date, item_value in self._history_pairs_before(history_map, target_date)
+            if window_start <= item_date < target_date
+        ]
+        if values:
+            return float(np.mean(values))
+
+        historical_values = [item_value for _, item_value in self._history_pairs_before(history_map, target_date)]
+        if historical_values:
+            return float(np.mean(historical_values[-window_days:]))
+        return None
+
+    def _build_feature_vector(self, target_date: date, history_map: Dict[date, float]) -> Optional[np.ndarray]:
+        history_pairs = self._history_pairs_before(history_map, target_date)
+        if len(history_pairs) < 2:
+            return None
+
+        last_known_value = float(history_pairs[-1][1])
+        lag_1 = self._get_lag_value(history_map, target_date, 1) or last_known_value
+        lag_7 = self._get_lag_value(history_map, target_date, 7) or lag_1
+        rolling_3 = self._get_rolling_mean(history_map, target_date, ROLLING_WINDOWS[0]) or lag_1
+        rolling_7 = self._get_rolling_mean(history_map, target_date, ROLLING_WINDOWS[1]) or rolling_3
+
+        return np.array(
+            [
+                float(target_date.toordinal()),
+                float(target_date.weekday()),
+                1.0 if target_date.weekday() >= 5 else 0.0,
+                float(target_date.month),
+                float(self._get_season(target_date)),
+                lag_1,
+                lag_7,
+                rolling_3,
+                rolling_7,
+            ],
+            dtype=np.float64,
+        )
+
+    def _prepare_training_dataset(self, points: List[Tuple[date, float]]) -> Tuple[np.ndarray, np.ndarray]:
+        history_map: Dict[date, float] = {}
+        x_rows: List[np.ndarray] = []
+        y_rows: List[float] = []
+
+        for point_date, point_value in points:
+            features = self._build_feature_vector(point_date, history_map)
+            if features is not None:
+                x_rows.append(features)
+                y_rows.append(float(point_value))
+            history_map[point_date] = float(point_value)
+
+        if not x_rows:
+            return np.empty((0, 0), dtype=np.float64), np.empty((0,), dtype=np.float64)
+        return np.vstack(x_rows), np.array(y_rows, dtype=np.float64)
+
+    @staticmethod
+    def _create_estimator(model_type: ForecastModelType):
+        if model_type == ForecastModelType.RANDOM_FOREST:
+            return RandomForestRegressor(
+                n_estimators=200,
+                max_depth=10,
+                min_samples_leaf=2,
+                random_state=42,
+                n_jobs=-1,
+            )
+        if model_type == ForecastModelType.GRADIENT_BOOSTING:
+            return GradientBoostingRegressor(random_state=42)
+        return LinearRegression()
+
+    def _fit_model(self, points: List[Tuple[date, float]], model_type: ForecastModelType) -> FittedForecastModel:
+        x_values, y_values = self._prepare_training_dataset(points)
+        if x_values.shape[0] >= MIN_ADVANCED_TRAIN_ROWS:
+            estimator = self._create_estimator(model_type)
+            estimator.fit(x_values, y_values)
+            return FittedForecastModel(
+                estimator=estimator,
+                model_type=model_type,
+                model_name=MODEL_NAME_BY_TYPE[model_type],
+                use_advanced_features=True,
+            )
+
+        linear_model = self._fit_linear_time_model(points)
+        return FittedForecastModel(
+            estimator=linear_model,
+            model_type=ForecastModelType.LINEAR_REGRESSION,
+            model_name=FALLBACK_MODEL_NAME,
+            use_advanced_features=False,
+        )
+
+    def _predict_value(
+        self,
+        fitted_model: FittedForecastModel,
+        target_date: date,
+        history_map: Dict[date, float],
+    ) -> float:
+        if fitted_model.use_advanced_features:
+            features = self._build_feature_vector(target_date, history_map)
+            if features is not None:
+                prediction = fitted_model.estimator.predict(features.reshape(1, -1))[0]
+                return round(float(prediction), 4)
+
+        prediction = fitted_model.estimator.predict(np.array([[target_date.toordinal()]], dtype=np.int64))[0]
+        return round(float(prediction), 4)
 
     def _build_backtest_map(
         self,
         facts_all: List[Tuple[date, float]],
         date_from: date,
         date_to: date,
+        model_type: ForecastModelType,
     ) -> Dict[date, float]:
         result: Dict[date, float] = {}
+        fitted_model = self._fit_model(facts_all, model_type)
+        history_map = {item_date: item_value for item_date, item_value in facts_all}
 
         for target_date in _iter_days(date_from, date_to):
-            history = [(fact_date, fact_value) for fact_date, fact_value in facts_all if fact_date < target_date]
-            if len(history) < 2:
+            if len(self._history_pairs_before(history_map, target_date)) < 2:
                 continue
-
-            model = self._fit_model(history)
-            prediction = float(model.predict(np.array([[target_date.toordinal()]], dtype=np.int64))[0])
-            result[target_date] = round(prediction, 4)
+            result[target_date] = self._predict_value(fitted_model, target_date, history_map)
 
         return result
 
@@ -137,19 +276,28 @@ class ForecastEngine:
         months_ahead: int,
         date_from: Optional[date] = None,
         date_to: Optional[date] = None,
+        model_type: ForecastModelType = ForecastModelType.LINEAR_REGRESSION,
     ) -> Dict[date, float]:
-        model = self._fit_model(facts_all)
+        fitted_model = self._fit_model(facts_all, model_type)
         last_fact_date = facts_all[-1][0]
+        history_map = {item_date: item_value for item_date, item_value in facts_all}
 
         start_date = max(last_fact_date + timedelta(days=1), date_from or (last_fact_date + timedelta(days=1)))
         end_date = date_to or _add_months(last_fact_date, months_ahead)
         if start_date > end_date:
             return {}
 
-        generated_dates = list(_iter_days(start_date, end_date))
-        x_values = np.array([item.toordinal() for item in generated_dates], dtype=np.int64).reshape(-1, 1)
-        predictions = model.predict(x_values)
-        return {item_date: round(float(item_value), 4) for item_date, item_value in zip(generated_dates, predictions)}
+        result: Dict[date, float] = {}
+        for item_date in _iter_days(start_date, end_date):
+            prediction = self._predict_value(fitted_model, item_date, history_map)
+            result[item_date] = prediction
+            history_map[item_date] = prediction
+
+        return result
+
+    @staticmethod
+    def _coerce_model_name(model_type: ForecastModelType) -> str:
+        return MODEL_NAME_BY_TYPE.get(model_type, FALLBACK_MODEL_NAME)
 
     def _persist_forecast_map(
         self,
@@ -159,10 +307,10 @@ class ForecastEngine:
         forecast_type_id: int,
     ) -> ForecastPersistenceInfo:
         created: List[ForecastRecord] = []
-        skipped_existing = 0
+        overwritten_existing = 0
 
         for forecast_date, forecast_value in sorted(forecast_map.items(), key=lambda item: item[0]):
-            existing = self.db.query(LaborCostRecord.id).filter(
+            existing = self.db.query(LaborCostRecord).filter(
                 LaborCostRecord.date == forecast_date,
                 LaborCostRecord.location_id == location_id,
                 LaborCostRecord.service_id == service_id,
@@ -170,7 +318,8 @@ class ForecastEngine:
             ).first()
 
             if existing is not None:
-                skipped_existing += 1
+                existing.ktr_value = forecast_value
+                overwritten_existing += 1
                 continue
 
             self.db.add(
@@ -185,7 +334,7 @@ class ForecastEngine:
             created.append(ForecastRecord(date=forecast_date, ktr=forecast_value))
 
         self.db.commit()
-        return ForecastPersistenceInfo(created=created, skipped_existing=skipped_existing, persisted=True)
+        return ForecastPersistenceInfo(created=created, skipped_existing=overwritten_existing, persisted=True)
 
     @staticmethod
     def _filter_map_by_range(source_map: Dict[date, float], date_range: DateRange) -> Dict[date, float]:
@@ -276,11 +425,10 @@ class ForecastEngine:
         forecast_type_id: int,
     ) -> DateRange:
         if not fact_rows:
-            raise ValueError("Фактические данные не найдены для выбранных location_id и service_id.")
+            raise ValueError("No factual data found for selected location_id and service_id.")
 
         fact_min = fact_rows[0][0]
         fact_max = fact_rows[-1][0]
-
         date_from = request.date_from or fact_min
 
         if request.date_to is not None:
@@ -305,7 +453,7 @@ class ForecastEngine:
 
     def _resolve_run_range(self, request: ForecastRequest, fact_rows: List[Tuple[date, float]]) -> DateRange:
         if not fact_rows:
-            raise ValueError("Фактические данные не найдены для выбранных location_id и service_id.")
+            raise ValueError("No factual data found for selected location_id and service_id.")
 
         fact_min = fact_rows[0][0]
         fact_max = fact_rows[-1][0]
@@ -348,6 +496,7 @@ class ForecastEngine:
             include_fact=include_fact,
             include_forecast=include_forecast,
             mode=AnalyticsMode.STORED_FORECAST,
+            model=ForecastModelType.LINEAR_REGRESSION,
         )
         return self.build_analytics_series(request)
 
@@ -359,12 +508,10 @@ class ForecastEngine:
             type_id=type_ids[RecordTypeCode.FACT],
         )
         if len(fact_rows_all) < 2:
-            raise ValueError("Недостаточно данных для прогнозирования. Нужно минимум 2 фактические точки.")
+            raise ValueError("Insufficient data for forecasting. At least 2 factual points are required.")
 
         date_range = self._resolve_analytics_range(request, fact_rows_all, type_ids[RecordTypeCode.FORECAST])
-
-        fact_map = self._to_map(fact_rows_all)
-        fact_map = self._filter_map_by_range(fact_map, date_range)
+        fact_map = self._filter_map_by_range(self._to_map(fact_rows_all), date_range)
 
         if request.mode == AnalyticsMode.STORED_FORECAST:
             stored_rows = self._load_records(
@@ -380,18 +527,21 @@ class ForecastEngine:
                 facts_all=fact_rows_all,
                 date_from=date_range.date_from,
                 date_to=min(date_range.date_to, fact_rows_all[-1][0]),
+                model_type=request.model,
             )
         else:
             backtest_map = self._build_backtest_map(
                 facts_all=fact_rows_all,
                 date_from=date_range.date_from,
                 date_to=min(date_range.date_to, fact_rows_all[-1][0]),
+                model_type=request.model,
             )
             future_map = self._build_future_map(
                 facts_all=fact_rows_all,
                 months_ahead=request.forecast_horizon_months,
                 date_from=date_range.date_from,
                 date_to=date_range.date_to,
+                model_type=request.model,
             )
             forecast_map = {**backtest_map, **future_map}
 
@@ -421,7 +571,7 @@ class ForecastEngine:
             meta=AnalyticsMeta(
                 location_id=request.location_id,
                 service_id=request.service_id,
-                model_name=MODEL_NAME,
+                model_name=self._coerce_model_name(request.model),
                 forecast_horizon_months=request.forecast_horizon_months,
                 generated_at=datetime.utcnow(),
             ),
@@ -435,12 +585,10 @@ class ForecastEngine:
             type_id=type_ids[RecordTypeCode.FACT],
         )
         if len(fact_rows_all) < 2:
-            raise ValueError("Недостаточно данных для прогнозирования. Нужно минимум 2 фактические точки.")
+            raise ValueError("Insufficient data for forecasting. At least 2 factual points are required.")
 
         date_range = self._resolve_run_range(request, fact_rows_all)
-
         fact_map = self._filter_map_by_range(self._to_map(fact_rows_all), date_range)
-
         created = ForecastPersistenceInfo(created=[], skipped_existing=0, persisted=False)
 
         if request.mode == ForecastRunMode.FUTURE:
@@ -449,24 +597,28 @@ class ForecastEngine:
                 months_ahead=request.months_ahead,
                 date_from=date_range.date_from,
                 date_to=date_range.date_to,
+                model_type=request.model,
             )
         elif request.mode == ForecastRunMode.BACKTEST:
             forecast_map = self._build_backtest_map(
                 facts_all=fact_rows_all,
                 date_from=date_range.date_from,
                 date_to=min(date_range.date_to, fact_rows_all[-1][0]),
+                model_type=request.model,
             )
         else:
             backtest_map = self._build_backtest_map(
                 facts_all=fact_rows_all,
                 date_from=date_range.date_from,
                 date_to=min(date_range.date_to, fact_rows_all[-1][0]),
+                model_type=request.model,
             )
             future_map = self._build_future_map(
                 facts_all=fact_rows_all,
                 months_ahead=request.months_ahead,
                 date_from=date_range.date_from,
                 date_to=date_range.date_to,
+                model_type=request.model,
             )
             forecast_map = {**backtest_map, **future_map}
 
@@ -493,7 +645,7 @@ class ForecastEngine:
             meta=AnalyticsMeta(
                 location_id=request.location_id,
                 service_id=request.service_id,
-                model_name=MODEL_NAME,
+                model_name=self._coerce_model_name(request.model),
                 forecast_horizon_months=request.months_ahead,
                 generated_at=datetime.utcnow(),
             ),
