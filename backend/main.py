@@ -6,7 +6,9 @@ from typing import Any, Optional, Type
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from backend.data.exporter import export_to_excel_bytes
@@ -15,6 +17,7 @@ from backend.db.database import Base, SessionLocal, engine, get_db
 from backend.db.models import LaborCostRecord, Location, RecordType, ServiceType
 from backend.db.record_types import RECORD_TYPE_DB_NAME
 from backend.forecast.analytics import ForecastEngine
+from backend.services.labor_cost_records import LaborCostRecordQueryService
 from backend.schemas import (
     AnalyticsSeriesRequest,
     AnalyticsSeriesResponse,
@@ -22,7 +25,9 @@ from backend.schemas import (
     ForecastRunResponse,
     ImportResult,
     LaborCostRecordCreate,
+    LaborCostRecordListQuery,
     LaborCostRecordRead,
+    LaborCostRecordSortBy,
     LaborCostRecordUpdate,
     LocationCreate,
     LocationRead,
@@ -32,6 +37,7 @@ from backend.schemas import (
     RecordTypeCreate,
     RecordTypeRead,
     RecordTypeUpdate,
+    SortOrder,
     ServiceTypeCreate,
     ServiceTypeRead,
     ServiceTypeUpdate,
@@ -55,12 +61,41 @@ def ensure_seed_data(db: Session) -> None:
     db.commit()
 
 
+def ensure_labor_cost_indexes(db: Session) -> None:
+    statements = [
+        """
+        CREATE INDEX IF NOT EXISTS ix_labor_cost_records_date_id_desc
+        ON labor_cost_records (date DESC, id DESC)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS ix_labor_cost_records_location_service_type_date
+        ON labor_cost_records (location_id, service_id, type_id, date)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS ix_labor_cost_records_location_date
+        ON labor_cost_records (location_id, date)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS ix_labor_cost_records_service_date
+        ON labor_cost_records (service_id, date)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS ix_labor_cost_records_type_date
+        ON labor_cost_records (type_id, date)
+        """,
+    ]
+    for statement in statements:
+        db.execute(text(statement))
+    db.commit()
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
         ensure_seed_data(db)
+        ensure_labor_cost_indexes(db)
     finally:
         db.close()
 
@@ -75,6 +110,37 @@ def build_paginated_response(items: list[Any], total: int, page: int, size: int)
 
 def get_pagination(page: int = Query(1, ge=1), size: int = Query(20, ge=1, le=100)) -> tuple[int, int]:
     return page, size
+
+
+def get_labor_cost_record_list_query(
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=100),
+    location_id: Optional[int] = Query(None, ge=1),
+    service_id: Optional[int] = Query(None, ge=1),
+    type_id: Optional[int] = Query(None, ge=1),
+    exact_date: Optional[date] = Query(None),
+    date_from: Optional[date] = Query(None),
+    date_to: Optional[date] = Query(None),
+    search: Optional[str] = Query(None, max_length=255),
+    sort_by: LaborCostRecordSortBy = Query(LaborCostRecordSortBy.DATE),
+    sort_order: SortOrder = Query(SortOrder.DESC),
+) -> LaborCostRecordListQuery:
+    try:
+        return LaborCostRecordListQuery(
+            page=page,
+            size=size,
+            location_id=location_id,
+            service_id=service_id,
+            type_id=type_id,
+            exact_date=exact_date,
+            date_from=date_from,
+            date_to=date_to,
+            search=search,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
 def commit_or_409(db: Session, message: str) -> None:
@@ -276,49 +342,11 @@ def delete_record_type(record_type_id: int, db: Session = Depends(get_db)) -> Re
 
 @app.get("/labor-cost-records", response_model=PaginatedResponse[LaborCostRecordRead])
 def list_labor_cost_records(
-    page: int = Query(1, ge=1),
-    size: int = Query(20, ge=1, le=100),
-    location_id: Optional[int] = Query(None),
-    service_id: Optional[int] = Query(None),
-    type_id: Optional[int] = Query(None),
-    exact_date: Optional[date] = Query(None),
-    date_from: Optional[date] = Query(None),
-    date_to: Optional[date] = Query(None),
+    params: LaborCostRecordListQuery = Depends(get_labor_cost_record_list_query),
     db: Session = Depends(get_db),
 ) -> dict:
-    query = db.query(
-        LaborCostRecord.id.label("id"),
-        LaborCostRecord.date.label("date"),
-        LaborCostRecord.ktr_value.label("ktr_value"),
-        LaborCostRecord.location_id.label("location_id"),
-        LaborCostRecord.service_id.label("service_id"),
-        LaborCostRecord.type_id.label("type_id"),
-        Location.city_name.label("location_name"),
-        ServiceType.service_name.label("service_name"),
-        RecordType.name.label("record_type_name"),
-    ).join(Location, Location.id == LaborCostRecord.location_id).join(
-        ServiceType, ServiceType.id == LaborCostRecord.service_id
-    ).join(
-        RecordType, RecordType.id == LaborCostRecord.type_id
-    )
-
-    if location_id is not None:
-        query = query.filter(LaborCostRecord.location_id == location_id)
-    if service_id is not None:
-        query = query.filter(LaborCostRecord.service_id == service_id)
-    if type_id is not None:
-        query = query.filter(LaborCostRecord.type_id == type_id)
-    if exact_date is not None:
-        query = query.filter(LaborCostRecord.date == exact_date)
-    if date_from is not None:
-        query = query.filter(LaborCostRecord.date >= date_from)
-    if date_to is not None:
-        query = query.filter(LaborCostRecord.date <= date_to)
-
-    total = query.count()
-    rows = query.order_by(LaborCostRecord.date.desc(), LaborCostRecord.id.desc()).offset((page - 1) * size).limit(size).all()
-    items = [dict(row._mapping) for row in rows]
-    return build_paginated_response(items, total, page, size)
+    result = LaborCostRecordQueryService(db).list_records(params)
+    return build_paginated_response(result.items, result.total, params.page, params.size)
 
 
 @app.post("/labor-cost-records", response_model=LaborCostRecordRead, status_code=status.HTTP_201_CREATED)
@@ -332,6 +360,37 @@ def create_labor_cost_record(
     commit_or_409(db, "LaborCostRecord with the same date/location/service/type already exists")
     db.refresh(entity)
     return get_labor_record_payload(db, entity.id)
+
+
+@app.get("/labor-cost-records/export")
+def export_labor_cost_records(
+    location_id: Optional[int] = Query(None),
+    service_id: Optional[int] = Query(None),
+    start_date: Optional[date] = Query(None),
+    end_date: Optional[date] = Query(None),
+    include_fact: bool = Query(True),
+    include_forecast: bool = Query(True),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    try:
+        content = export_to_excel_bytes(
+            db=db,
+            location_id=location_id,
+            service_id=service_id,
+            start_date=start_date,
+            end_date=end_date,
+            include_fact=include_fact,
+            include_forecast=include_forecast,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    file_name = "labor_cost_records_export.xlsx"
+    return StreamingResponse(
+        BytesIO(content),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{file_name}"'},
+    )
 
 
 @app.get("/labor-cost-records/{record_id}", response_model=LaborCostRecordRead)
@@ -376,37 +435,6 @@ async def import_labor_cost_records(file: UploadFile = File(...)) -> dict:
         return process_excel_bytes(content)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
-
-
-@app.get("/labor-cost-records/export")
-def export_labor_cost_records(
-    location_id: Optional[int] = Query(None),
-    service_id: Optional[int] = Query(None),
-    start_date: Optional[date] = Query(None),
-    end_date: Optional[date] = Query(None),
-    include_fact: bool = Query(True),
-    include_forecast: bool = Query(True),
-    db: Session = Depends(get_db),
-) -> StreamingResponse:
-    try:
-        content = export_to_excel_bytes(
-            db=db,
-            location_id=location_id,
-            service_id=service_id,
-            start_date=start_date,
-            end_date=end_date,
-            include_fact=include_fact,
-            include_forecast=include_forecast,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
-
-    file_name = "labor_cost_records_export.xlsx"
-    return StreamingResponse(
-        BytesIO(content),
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="{file_name}"'},
-    )
 
 
 @app.post("/analytics/series", response_model=AnalyticsSeriesResponse)

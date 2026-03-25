@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -42,6 +42,13 @@ def _add_months(base: date, months: int) -> date:
     month_lengths = [31, 29 if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
     day = min(base.day, month_lengths[month - 1])
     return date(year, month, day)
+
+
+def _iter_days(date_from: date, date_to: date) -> Iterable[date]:
+    current = date_from
+    while current <= date_to:
+        yield current
+        current += timedelta(days=1)
 
 
 class ForecastEngine:
@@ -113,10 +120,8 @@ class ForecastEngine:
     ) -> Dict[date, float]:
         result: Dict[date, float] = {}
 
-        for idx, (target_date, _) in enumerate(facts_all):
-            if target_date < date_from or target_date > date_to:
-                continue
-            history = facts_all[:idx]
+        for target_date in _iter_days(date_from, date_to):
+            history = [(fact_date, fact_value) for fact_date, fact_value in facts_all if fact_date < target_date]
             if len(history) < 2:
                 continue
 
@@ -136,18 +141,15 @@ class ForecastEngine:
         model = self._fit_model(facts_all)
         last_fact_date = facts_all[-1][0]
 
-        generated_dates = [_add_months(last_fact_date, idx) for idx in range(1, months_ahead + 1)]
-        filtered_dates = [
-            item
-            for item in generated_dates
-            if (date_from is None or item >= date_from) and (date_to is None or item <= date_to)
-        ]
-        if not filtered_dates:
+        start_date = max(last_fact_date + timedelta(days=1), date_from or (last_fact_date + timedelta(days=1)))
+        end_date = date_to or _add_months(last_fact_date, months_ahead)
+        if start_date > end_date:
             return {}
 
-        x_values = np.array([item.toordinal() for item in filtered_dates], dtype=np.int64).reshape(-1, 1)
+        generated_dates = list(_iter_days(start_date, end_date))
+        x_values = np.array([item.toordinal() for item in generated_dates], dtype=np.int64).reshape(-1, 1)
         predictions = model.predict(x_values)
-        return {item_date: round(float(item_value), 4) for item_date, item_value in zip(filtered_dates, predictions)}
+        return {item_date: round(float(item_value), 4) for item_date, item_value in zip(generated_dates, predictions)}
 
     def _persist_forecast_map(
         self,
@@ -294,7 +296,7 @@ class ForecastEngine:
             forecast_max = latest_forecast[-1][0] if latest_forecast else fact_max
             date_to = max(fact_max, forecast_max)
         else:
-            date_to = _add_months(fact_max, request.forecast_horizon_months)
+            date_to = max(fact_max, date.today())
 
         if date_from > date_to:
             raise ValueError("date_from must be less than or equal to date_to")
@@ -320,7 +322,7 @@ class ForecastEngine:
         elif request.mode == ForecastRunMode.BACKTEST:
             date_to = fact_max
         else:
-            date_to = _add_months(fact_max, request.months_ahead)
+            date_to = max(fact_max, date.today())
 
         if date_from > date_to:
             raise ValueError("date_from must be less than or equal to date_to")
@@ -377,13 +379,13 @@ class ForecastEngine:
             forecast_map = self._build_backtest_map(
                 facts_all=fact_rows_all,
                 date_from=date_range.date_from,
-                date_to=date_range.date_to,
+                date_to=min(date_range.date_to, fact_rows_all[-1][0]),
             )
         else:
             backtest_map = self._build_backtest_map(
                 facts_all=fact_rows_all,
                 date_from=date_range.date_from,
-                date_to=date_range.date_to,
+                date_to=min(date_range.date_to, fact_rows_all[-1][0]),
             )
             future_map = self._build_future_map(
                 facts_all=fact_rows_all,
@@ -392,6 +394,14 @@ class ForecastEngine:
                 date_to=date_range.date_to,
             )
             forecast_map = {**backtest_map, **future_map}
+
+        if request.mode != AnalyticsMode.STORED_FORECAST and forecast_map:
+            self._persist_forecast_map(
+                forecast_map=forecast_map,
+                location_id=request.location_id,
+                service_id=request.service_id,
+                forecast_type_id=type_ids[RecordTypeCode.FORECAST],
+            )
 
         metrics = self._calculate_metrics(
             fact_map=fact_map if request.include_fact else {},
@@ -440,23 +450,17 @@ class ForecastEngine:
                 date_from=date_range.date_from,
                 date_to=date_range.date_to,
             )
-            created = self._persist_forecast_map(
-                forecast_map=forecast_map,
-                location_id=request.location_id,
-                service_id=request.service_id,
-                forecast_type_id=type_ids[RecordTypeCode.FORECAST],
-            )
         elif request.mode == ForecastRunMode.BACKTEST:
             forecast_map = self._build_backtest_map(
                 facts_all=fact_rows_all,
                 date_from=date_range.date_from,
-                date_to=date_range.date_to,
+                date_to=min(date_range.date_to, fact_rows_all[-1][0]),
             )
         else:
             backtest_map = self._build_backtest_map(
                 facts_all=fact_rows_all,
                 date_from=date_range.date_from,
-                date_to=date_range.date_to,
+                date_to=min(date_range.date_to, fact_rows_all[-1][0]),
             )
             future_map = self._build_future_map(
                 facts_all=fact_rows_all,
@@ -464,13 +468,15 @@ class ForecastEngine:
                 date_from=date_range.date_from,
                 date_to=date_range.date_to,
             )
+            forecast_map = {**backtest_map, **future_map}
+
+        if forecast_map:
             created = self._persist_forecast_map(
-                forecast_map=future_map,
+                forecast_map=forecast_map,
                 location_id=request.location_id,
                 service_id=request.service_id,
                 forecast_type_id=type_ids[RecordTypeCode.FORECAST],
             )
-            forecast_map = {**backtest_map, **future_map}
 
         metrics = self._calculate_metrics(fact_map=fact_map, forecast_map=forecast_map)
         series = self._normalize_series(

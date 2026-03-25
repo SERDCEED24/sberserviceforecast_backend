@@ -113,6 +113,45 @@ class LaborCostRecordFilter(BaseModel):
     date_to: Optional[date] = None
 
 
+class SortOrder(str, Enum):
+    ASC = "asc"
+    DESC = "desc"
+
+
+class LaborCostRecordSortBy(str, Enum):
+    DATE = "date"
+    KTR_VALUE = "ktr_value"
+    ID = "id"
+    LOCATION_NAME = "location_name"
+    SERVICE_NAME = "service_name"
+    RECORD_TYPE_NAME = "record_type_name"
+
+
+class LaborCostRecordListQuery(BaseModel):
+    page: int = Field(default=1, ge=1)
+    size: int = Field(default=20, ge=1, le=100)
+    location_id: Optional[int] = Field(default=None, ge=1)
+    service_id: Optional[int] = Field(default=None, ge=1)
+    type_id: Optional[int] = Field(default=None, ge=1)
+    exact_date: Optional[date] = None
+    date_from: Optional[date] = None
+    date_to: Optional[date] = None
+    search: Optional[str] = Field(default=None, max_length=255)
+    sort_by: LaborCostRecordSortBy = LaborCostRecordSortBy.DATE
+    sort_order: SortOrder = SortOrder.DESC
+
+    @model_validator(mode="after")
+    def validate_fields(self) -> "LaborCostRecordListQuery":
+        if self.exact_date is not None and (self.date_from is not None or self.date_to is not None):
+            raise ValueError("exact_date cannot be combined with date_from/date_to")
+        if self.date_from and self.date_to and self.date_from > self.date_to:
+            raise ValueError("date_from must be less than or equal to date_to")
+        if self.search is not None:
+            normalized = self.search.strip()
+            self.search = normalized or None
+        return self
+
+
 class ImportResult(BaseModel):
     inserted: int
     skipped: int
